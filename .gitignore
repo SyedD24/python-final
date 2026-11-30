@@ -1,0 +1,6 @@
+__pycache__/
+*.pyc
+.venv/
+study_assistant.db
+.coverage
+.pytest_cache/
