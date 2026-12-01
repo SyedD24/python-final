@@ -47,6 +47,70 @@ COLON_RE = re.compile(r"^(?P<term>[^:]{2,50}):\s+(?P<definition>.{8,})$")
 ACRONYM_RE = re.compile(r"\b[A-Z][A-Z0-9]{1,}\b")
 MARKDOWN_PREFIX_RE = re.compile(r"^\s*(?:#{1,6}\s+|[-*+]\s+|\d+[.)]\s+)")
 
+# --- "fact" notes: "The professor of this course is Professor Cintas",
+#     "The class meets in room 4022", "Q: ... A: ..." --------------------------------------------
+PERSON_WORDS = {
+    "professor",
+    "teacher",
+    "instructor",
+    "author",
+    "president",
+    "manager",
+    "founder",
+    "creator",
+    "ceo",
+    "director",
+    "leader",
+    "principal",
+    "coach",
+    "captain",
+    "chair",
+    "dean",
+    "inventor",
+}
+MONTHS = {
+    "january",
+    "february",
+    "march",
+    "april",
+    "may",
+    "june",
+    "july",
+    "august",
+    "september",
+    "october",
+    "november",
+    "december",
+}
+EVENT_VERBS = {
+    "meets": "meet",
+    "starts": "start",
+    "begins": "begin",
+    "ends": "end",
+    "opens": "open",
+    "closes": "close",
+    "takes place": "take place",
+}
+NAMED_RE = re.compile(
+    r"^(?P<subj>.{2,60}?)\s+(?P<be>is|are)\s+(?P<verb>named|called)\s+(?P<value>.+)$", re.IGNORECASE
+)
+ATTRIBUTE_RE = re.compile(r"^(?P<subj>the\s+.{2,60}?)\s+(?:is|are)\s+(?P<value>.+)$", re.IGNORECASE)
+EVENT_RE = re.compile(
+    r"^(?P<subj>.{2,50}?)\s+(?P<verb>meets|starts|begins|ends|opens|closes|takes place)\s+"
+    r"(?P<prep>in|at|on|every|from|by)\s+(?P<rest>.+)$",
+    re.IGNORECASE,
+)
+HELD_RE = re.compile(
+    r"^(?P<subj>.{2,50}?)\s+(?P<be>is|are)\s+(?P<verb>held|located|scheduled|taught)\s+"
+    r"(?P<prep>in|at|on)\s+(?P<rest>.+)$",
+    re.IGNORECASE,
+)
+QA_PREFIX_RE = re.compile(
+    r"^(?:q|question)\s*[:.)-]\s*(?P<q>.+?)\s*(?:\||\s+(?:a|answer)\s*[:.)-])\s*(?P<a>.+)$",
+    re.IGNORECASE,
+)
+QUESTION_ANSWER_RE = re.compile(r"^(?P<q>[A-Z][^?]{4,150}\?)\s+(?P<a>\S.{0,300})$")
+
 
 @dataclass
 class SuggestedCard:
@@ -81,6 +145,99 @@ def clean_markdown(text: str) -> str:
 
 def _clean_term(term: str) -> str:
     return term.strip(" .,:;")
+
+
+def _lower_first(text: str) -> str:
+    """Lower-case a leading 'The'/'A'/'An' so the subject reads naturally mid-question."""
+    first, _, rest = text.partition(" ")
+    return f"{first.lower()} {rest}" if first.lower() in {"the", "a", "an"} else text
+
+
+def _capitalise(text: str) -> str:
+    text = text.strip()
+    return text[:1].upper() + text[1:]
+
+
+def _explicit_qa_card(line: str) -> SuggestedCard | None:
+    """Lines that already contain a question and answer ("Q: ... A: ..." or "Question? Answer")."""
+    match = QA_PREFIX_RE.match(line.strip()) or QUESTION_ANSWER_RE.match(line.strip())
+    if not match:
+        return None
+    question, answer = match.group("q").strip(), match.group("a").strip().lstrip("|:- ")
+    if not question.endswith("?"):
+        question += "?"
+    return SuggestedCard(_capitalise(question), _capitalise(answer), "qa", 1.0, "question-answer")
+
+
+def _fact_card(sentence: str) -> SuggestedCard | None:  # pylint: disable=too-many-return-statements
+    """Short factual statements become who/what/when/where questions with a short answer."""
+    text = sentence.strip().rstrip(".")
+    if not text or text.split()[0].lower() in PRONOUN_STARTS:
+        return None
+
+    named = NAMED_RE.match(text)
+    if named and (named.group("verb").lower() == "named" or len(named.group("subj").split()) <= 4):
+        subject, verb = named.group("subj"), named.group("verb").lower()
+        be = named.group("be").lower()
+        return SuggestedCard(
+            f"What {be} {_lower_first(subject)} {verb}?",
+            _capitalise(named.group("value")),
+            "qa",
+            0.95,
+            "fact",
+        )
+
+    event = EVENT_RE.match(text)
+    if event:
+        subject = _lower_first(event.group("subj"))
+        base = EVENT_VERBS[event.group("verb").lower()]
+        prep, rest = event.group("prep").lower(), event.group("rest").strip()
+        first_word = rest.split()[0].lower()
+        has_clock = bool(re.search(r"\d\s*(?::\d\d|am|pm|a\.m|p\.m)", rest, re.IGNORECASE))
+        if prep in {"at", "from", "by"} and has_clock:
+            return SuggestedCard(
+                f"What time does {subject} {base}?", _capitalise(rest), "qa", 0.95, "fact"
+            )
+        if prep in {"every", "on"} or first_word in MONTHS or re.fullmatch(r"\d{4}", first_word):
+            answer = f"{prep} {rest}" if prep == "every" else rest
+            return SuggestedCard(
+                f"When does {subject} {base}?", _capitalise(answer), "qa", 0.95, "fact"
+            )
+        if prep in {"in", "at"}:
+            return SuggestedCard(
+                f"Where does {subject} {base}?", _capitalise(rest), "qa", 0.95, "fact"
+            )
+
+    held = HELD_RE.match(text)
+    if held:
+        subject = _lower_first(held.group("subj"))
+        verb, be = held.group("verb").lower(), held.group("be").lower()
+        rest = held.group("rest").strip()
+        first_word = rest.split()[0].lower()
+        when = (
+            first_word in MONTHS
+            or re.fullmatch(r"\d{4}", first_word)
+            or re.search(r"\d\s*(?::\d\d|am|pm)", rest, re.I)
+        )
+        asks = "When" if (when or held.group("prep").lower() == "on") else "Where"
+        return SuggestedCard(
+            f"{asks} {be} {subject} {verb}?", _capitalise(rest), "qa", 0.95, "fact"
+        )
+
+    attribute = ATTRIBUTE_RE.match(text)
+    if attribute:
+        subject, value = attribute.group("subj"), attribute.group("value").strip()
+        if (
+            len(value.split()) <= 8
+            and len(subject.split()) <= 7
+            and not re.match(r"(?:a|an|the)\s", value, re.IGNORECASE)
+        ):
+            head = subject.split(" of ")[0].split()[-1].lower()
+            word = "Who" if head in PERSON_WORDS else "What"
+            return SuggestedCard(
+                f"{word} is {_lower_first(subject)}?", _capitalise(value), "qa", 0.95, "fact"
+            )
+    return None
 
 
 def _definition_card(sentence: str) -> SuggestedCard | None:
@@ -164,9 +321,9 @@ def generate_cards(text: str, max_cards: int = 30) -> list[SuggestedCard]:
     for line in cleaned.splitlines():
         if not line:
             continue
-        colon = _colon_card(line)
-        if colon:
-            suggestions.append(colon)
+        explicit = _explicit_qa_card(line) or _colon_card(line)
+        if explicit:
+            suggestions.append(explicit)
         else:
             prose_lines.append(line)
 
@@ -180,7 +337,9 @@ def generate_cards(text: str, max_cards: int = 30) -> list[SuggestedCard]:
         for sent in doc.sents:
             if len(sent.text.split()) < 4:
                 continue
-            card = _definition_card(sent.text) or _cloze_card(sent, frequency)
+            card = (
+                _fact_card(sent.text) or _definition_card(sent.text) or _cloze_card(sent, frequency)
+            )
             if card:
                 suggestions.append(card)
 
